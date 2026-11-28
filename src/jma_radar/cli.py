@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
+import numpy as np
 import typer
 
 from . import __version__, fetch_grid
 from .client import DEFAULT_CONCURRENCY, JmaTileClient
 from .constants import DEFAULT_ELEMENT, DEFAULT_ZR_A, DEFAULT_ZR_B, VALID_ZOOMS
 from .io import to_dataset, write_geotiff, write_netcdf, write_png, write_series
-from .mosaic import ResampleMethod
+from .mosaic import LatLonGrid, ResampleMethod
 from .tiles import domain_tile_range
-from .window import fetch_window, parse_start
+from .window import WindowFrame, fetch_window, parse_start
 
 app = typer.Typer(
     name="jma-radar",
@@ -263,6 +265,16 @@ def window(
     concurrency: Annotated[
         int, typer.Option(help="Parallel tile downloads.")
     ] = DEFAULT_CONCURRENCY,
+    cached_history: Annotated[
+        bool,
+        typer.Option(
+            "--cached-history/--no-cached-history",
+            help=(
+                "With --frames-dir, also take the window's five-minute slots older than "
+                "the listing from the frame cache where their file exists."
+            ),
+        ),
+    ] = True,
     as_json: Annotated[
         bool, typer.Option("--json", help="Print a JSON summary of the window on stdout.")
     ] = False,
@@ -272,8 +284,10 @@ def window(
 
     The listing (targetTimes_N1) names the last three hours of analyses; a
     window is those whose time lies between START and START + HOURS. With
-    --frames-dir, each frame is cached one file each and a repeated run
-    fetches only what the listing gained.
+    --frames-dir, each frame is cached one file each, a repeated run fetches
+    only what the listing gained, and slots older than the listing come from
+    the cache (missing ones are gaps in the series). Frames are written one
+    at a time from the cache, so memory does not grow with the window.
     """
     _configure_logging(verbose)
     if zoom not in VALID_ZOOMS:
@@ -305,6 +319,8 @@ def window(
                 frames_dir=frames_dir,
                 client=client,
                 progress=progress,
+                cached_history=cached_history,
+                hold_grids=False,
             )
 
     if not frames:
@@ -316,15 +332,31 @@ def window(
     path = out or Path(f"hrpns_{first_hour:%Y%m%d%H}_{hours}h.nc")
     if not variable.isidentifier():
         raise typer.BadParameter("variable must be a valid NetCDF variable name")
+
+    # The writer loads each frame once; what the summary needs of it is taken
+    # then, so no frame is read twice or held past its write.
+    observed: dict[str, int] = {}
+    axes: dict[str, np.ndarray] = {}
+
+    def loader(frame: WindowFrame) -> Callable[[], LatLonGrid]:
+        def load() -> LatLonGrid:
+            grid = frame.load()
+            observed[frame.validtime] = int(np.count_nonzero(grid.levels))
+            axes.setdefault("lat", grid.lat)
+            axes.setdefault("lon", grid.lon)
+            return grid
+
+        return load
+
     write_series(
-        [(frame.grid, frame.validtime) for frame in frames],
+        [(loader(frame), frame.validtime) for frame in frames],
         path,
         zoom=zoom,
         method=resampling,
         variable=variable,
     )
 
-    grid = frames[0].grid
+    lat, lon = axes["lat"], axes["lon"]
     summary = {
         "start": f"{first_hour:%Y%m%d%H}",
         "hours": hours,
@@ -332,17 +364,18 @@ def window(
         "variable": variable,
         "grid": {
             **spec.to_json(),
-            "nlat": int(grid.lat.size),
-            "nlon": int(grid.lon.size),
-            "north": float(grid.lat[0] + spec.dlat / 2.0),
-            "west": float(grid.lon[0] - spec.dlon / 2.0),
+            "nlat": int(lat.size),
+            "nlon": int(lon.size),
+            "north": float(lat[0] + spec.dlat / 2.0),
+            "west": float(lon[0] - spec.dlon / 2.0),
         },
         "frames": [
             {
                 "basetime": frame.target.basetime,
                 "validtime": frame.validtime,
                 "path": str(frame.path) if frame.path is not None else None,
-                "observed_cells": int((frame.grid.levels > 0).sum()),
+                "listed": frame.listed,
+                "observed_cells": observed[frame.validtime],
             }
             for frame in frames
         ],
@@ -352,7 +385,7 @@ def window(
         typer.echo(json.dumps(summary, indent=2))
     else:
         typer.echo(
-            f"wrote {path} frames={len(frames)} shape={grid.shape} "
+            f"wrote {path} frames={len(frames)} shape={(lat.size, lon.size)} "
             f"first={frames[0].validtime} last={frames[-1].validtime}"
         )
 

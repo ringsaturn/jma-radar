@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -120,3 +121,44 @@ def test_write_geotiff(tmp_path: Path) -> None:
         data = src.read(1)
     assert np.isnan(data[0, 0])
     assert data[1, 1] == 3.0  # rain_rate band by default
+
+
+def test_write_series_loads_each_frame_once(tmp_path: Path) -> None:
+    from jma_radar.io import write_series
+
+    grid = _grid()
+    calls: list[str] = []
+
+    def loader(validtime: str) -> Callable[[], LatLonGrid]:
+        def load() -> LatLonGrid:
+            calls.append(validtime)
+            return grid
+
+        return load
+
+    validtimes = ["20260916011000", "20260916010000", "20260916010500"]
+    path = write_series(
+        [(loader(validtime), validtime) for validtime in validtimes], tmp_path / "s.nc", zoom=6
+    )
+    assert calls == sorted(validtimes)
+    with xr.open_dataset(path) as dataset:
+        assert dataset.sizes["time"] == 3
+        np.testing.assert_array_equal(dataset["level"].values[1], grid.levels)
+
+
+def test_write_series_removes_the_file_when_a_loaded_frame_is_off_grid(tmp_path: Path) -> None:
+    from jma_radar.io import write_series
+
+    good = _grid()
+    shifted = LatLonGrid(lat=good.lat + 1.0, lon=good.lon, levels=good.levels)
+    out = tmp_path / "s.nc"
+    with pytest.raises(ValueError, match="same grid"):
+        write_series(
+            [(lambda: good, "20260916010000"), (lambda: shifted, "20260916010500")],
+            out,
+            zoom=6,
+        )
+    assert not out.exists()
+    with pytest.raises(ValueError, match="two frames"):
+        write_series([(lambda: good, BASETIME), (good, BASETIME)], out, zoom=6)
+    assert not out.exists()

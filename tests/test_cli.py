@@ -173,3 +173,81 @@ def test_window_rejects_bad_arguments() -> None:
         runner.invoke(app, ["window", "--start", "2026091601", "--method", "mean"]).exit_code != 0
     )
     assert runner.invoke(app, ["window", "--start", "2026091601", "--step", "-1"]).exit_code != 0
+
+
+def test_window_takes_cached_frames_older_than_the_listing(
+    httpx_mock: HTTPXMock, fixtures_dir: Path, tmp_path: Path
+) -> None:
+    import json
+
+    import numpy as np
+
+    from jma_radar.io import to_dataset, write_netcdf
+    from jma_radar.mosaic import LatLonGrid, make_grid
+    from jma_radar.window import GridSpec
+
+    bbox = (130.0, 30.0, 140.0, 40.0)
+    spec = GridSpec(zoom=4, dlon=0.5, dlat=0.5, bbox=bbox, method="max")
+    lat, lon = make_grid(4, bbox=bbox, dlon=0.5, dlat=0.5)
+    frames_dir = tmp_path / "frames"
+    for validtime in ("20260916000000", "20260916001000"):
+        grid = LatLonGrid(lat=lat, lon=lon, levels=np.full((lat.size, lon.size), 3, np.uint8))
+        write_netcdf(
+            to_dataset(grid, basetime=validtime, validtime=validtime, zoom=4),
+            frames_dir / spec.key / f"hrpns_{validtime}.nc",
+        )
+    listed = "20260916010000"
+    httpx_mock.add_response(
+        url=TARGET_TIMES_URL_TEMPLATE.format(kind="N1"),
+        content=json.dumps(
+            [{"basetime": listed, "validtime": listed, "elements": ["hrpns"]}]
+        ).encode(),
+    )
+    tile = (fixtures_dir / "hrpns" / "20260916010500_z4_x13_y6.png").read_bytes()
+    for x, y in domain_tile_range(4):
+        httpx_mock.add_response(url=tile_url(listed, listed, 4, x, y), content=tile)
+    arguments = [
+        "window",
+        "--start",
+        "2026091600",
+        "--hours",
+        "1",
+        "--zoom",
+        "4",
+        "--step",
+        "0.5",
+        "--bbox",
+        "130,30,140,40",
+        "--method",
+        "max",
+        "--frames-dir",
+        str(frames_dir),
+        "--out",
+        str(tmp_path / "window.nc"),
+        "--json",
+    ]
+    result = runner.invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)
+    assert [(frame["validtime"], frame["listed"]) for frame in summary["frames"]] == [
+        ("20260916000000", False),
+        ("20260916001000", False),
+        (listed, True),
+    ]
+    assert summary["frames"][0]["observed_cells"] == lat.size * lon.size
+    assert summary["grid"]["nlat"] == lat.size and summary["grid"]["nlon"] == lon.size
+    with xr.open_dataset(tmp_path / "window.nc") as dataset:
+        assert dataset.sizes["time"] == 3
+        assert float(dataset["rain_rate"].values[0].max()) == 3.0
+
+    # Without the history the window is the listing's alone.
+    httpx_mock.reset()
+    httpx_mock.add_response(
+        url=TARGET_TIMES_URL_TEMPLATE.format(kind="N1"),
+        content=json.dumps(
+            [{"basetime": listed, "validtime": listed, "elements": ["hrpns"]}]
+        ).encode(),
+    )
+    result = runner.invoke(app, [*arguments, "--no-cached-history"])
+    assert result.exit_code == 0, result.output
+    assert [frame["validtime"] for frame in json.loads(result.stdout)["frames"]] == [listed]

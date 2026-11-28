@@ -35,6 +35,7 @@ from .io import (
     DBZ_DISCLAIMER,
     DISCLAIMER,
     RAIN_RATE_UNITS,
+    FrameSource,
     read_levels,
     to_dataset,
     to_series_dataset,
@@ -53,7 +54,14 @@ from .levels import (
 from .mosaic import LatLonGrid, ResampleMethod, assemble_mosaic, make_grid, to_latlon_grid
 from .tiles import TileRange, domain_tile_range, tile_bounds
 from .times import TargetTime, latest, parse_target_times, parse_time
-from .window import GridSpec, WindowFrame, fetch_window, parse_start, window_target_times
+from .window import (
+    GridSpec,
+    WindowFrame,
+    cached_history_times,
+    fetch_window,
+    parse_start,
+    window_target_times,
+)
 
 __version__ = "0.2.0"
 
@@ -72,6 +80,7 @@ __all__ = [
     "PRODUCT_NAME",
     "RAIN_RATE_UNITS",
     "VALID_ZOOMS",
+    "FrameSource",
     "GridSpec",
     "JmaTileClient",
     "LatLonGrid",
@@ -82,6 +91,7 @@ __all__ = [
     "WindowFrame",
     "__version__",
     "assemble_mosaic",
+    "cached_history_times",
     "decode_tile",
     "domain_tile_range",
     "fetch_dataset",

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,14 @@ from jma_radar.constants import TARGET_TIMES_URL_TEMPLATE
 from jma_radar.io import to_series_dataset, write_netcdf, write_series
 from jma_radar.tiles import domain_tile_range
 from jma_radar.times import TargetTime, parse_target_times
-from jma_radar.window import GridSpec, fetch_window, parse_start, window_target_times
+from jma_radar.window import (
+    GridSpec,
+    WindowFrame,
+    cached_history_times,
+    fetch_window,
+    parse_start,
+    window_target_times,
+)
 
 
 def _entries(fixtures_dir: Path) -> list[TargetTime]:
@@ -309,3 +317,218 @@ def test_write_series_rejects_what_the_series_rejects(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="variable name"):
         write_series([(a, "20260916010000")], out, zoom=4, variable="rain rate")
     assert not out.exists()
+
+
+def test_write_series_from_loaders_matches_the_grid_path(tmp_path: Path) -> None:
+    """Frames handed over as loaders write the same file as frames handed
+    over as grids, each loaded once, in time order."""
+    from jma_radar.constants import MAX_LEVEL
+    from jma_radar.mosaic import LatLonGrid
+
+    rng = np.random.default_rng(2)
+    lat = np.array([40.0, 39.5, 39.0])
+    lon = np.array([130.0, 130.5, 131.0, 131.5])
+    grids = {
+        validtime: LatLonGrid(
+            lat=lat, lon=lon, levels=rng.integers(0, MAX_LEVEL + 1, (3, 4), dtype=np.uint8)
+        )
+        for validtime in ("20260916010500", "20260916010000", "20260916011500")
+    }
+    loads: list[str] = []
+
+    def loader(validtime: str) -> Callable[[], LatLonGrid]:
+        def load() -> LatLonGrid:
+            loads.append(validtime)
+            return grids[validtime]
+
+        return load
+
+    reference = write_series(
+        [(grid, validtime) for validtime, grid in grids.items()],
+        tmp_path / "grids.nc",
+        zoom=4,
+        method="max",
+        variable="prate",
+    )
+    streamed = write_series(
+        [(loader(validtime), validtime) for validtime in grids],
+        tmp_path / "loaders.nc",
+        zoom=4,
+        method="max",
+        variable="prate",
+    )
+    assert loads == sorted(grids)
+    assert _ncdump(streamed) == _ncdump(reference)
+    with (
+        xr.open_dataset(reference, mask_and_scale=False) as raw_reference,
+        xr.open_dataset(streamed, mask_and_scale=False) as raw_streamed,
+    ):
+        for name in ("prate", "level", "time", "lat", "lon"):
+            np.testing.assert_array_equal(raw_streamed[name].values, raw_reference[name].values)
+
+
+def _spec() -> GridSpec:
+    return GridSpec(zoom=4, dlon=0.5, dlat=0.5, bbox=(130.0, 30.0, 140.0, 40.0), method="max")
+
+
+def _cache_frame(frames_dir: Path, validtime: str, level: int) -> Path:
+    """A frame cache file as fetch_window writes it, every cell ``level``."""
+    from jma_radar.io import to_dataset
+    from jma_radar.mosaic import LatLonGrid, make_grid
+
+    spec = _spec()
+    lat, lon = make_grid(spec.zoom, bbox=spec.bbox, dlon=spec.dlon, dlat=spec.dlat)
+    grid = LatLonGrid(lat=lat, lon=lon, levels=np.full((lat.size, lon.size), level, np.uint8))
+    path = frames_dir / spec.key / f"hrpns_{validtime}.nc"
+    dataset = to_dataset(grid, basetime=validtime, validtime=validtime, zoom=spec.zoom)
+    dataset.attrs["resampling"] = spec.method
+    return write_netcdf(dataset, path)
+
+
+def test_cached_history_times_are_the_slots_older_than_the_listing() -> None:
+    listing = [
+        TargetTime(validtime, validtime, ("hrpns",))
+        for validtime in ("20260916010000", "20260916005000")
+    ]
+    slots = cached_history_times(listing, parse_start("2026091600"), 1)
+    # Five-minute marks from the start up to the one before the oldest
+    # listed analysis; the slot the listing skips (00:55) is not one.
+    assert slots == [f"20260916{minute // 60:02d}{minute % 60:02d}00" for minute in range(0, 50, 5)]
+    # A start between marks begins at the next mark.
+    assert cached_history_times(listing, parse_start("20260916000200"), 1)[0] == "20260916000500"
+    # A window the listing covers has none; an empty listing anchors none.
+    assert cached_history_times(listing, parse_start("20260916005000"), 1) == []
+    assert cached_history_times([], parse_start("2026091600"), 1) == []
+    forecast = [TargetTime("20260916010000", "20260916013000", ("hrpns",))]
+    assert cached_history_times(forecast, parse_start("2026091600"), 1) == []
+
+
+def test_fetch_window_takes_cached_frames_older_than_the_listing(
+    httpx_mock: HTTPXMock, fixtures_dir: Path, tmp_path: Path
+) -> None:
+    frames_dir = tmp_path / "frames"
+    # Cached slots older than the listing, with gaps (00:10, 00:20 ... 00:45),
+    # one before the window (23:55), and one the listing spans but skips
+    # (00:55), which must not be taken.
+    for validtime, level in (
+        ("20260915235500", 5),
+        ("20260916000000", 2),
+        ("20260916000500", 3),
+        ("20260916001500", 4),
+        ("20260916005500", 9),
+    ):
+        _cache_frame(frames_dir, validtime, level)
+    listed = ["20260916005000", "20260916010000"]
+    _mock_window(httpx_mock, fixtures_dir, listed)
+    spec = _spec()
+    with JmaTileClient() as client:
+        frames, got_spec = fetch_window(
+            "2026091600",
+            1,
+            zoom=4,
+            step=0.5,
+            bbox=spec.bbox,
+            method="max",
+            frames_dir=frames_dir,
+            client=client,
+        )
+    assert got_spec == spec
+    assert [frame.validtime for frame in frames] == [
+        "20260916000000",
+        "20260916000500",
+        "20260916001500",
+        *listed,
+    ]
+    assert [frame.listed for frame in frames] == [False, False, False, True, True]
+    # Listed frames are fetched as before: the listing plus their tiles, no
+    # request for any cached slot.
+    requests = httpx_mock.get_requests()
+    assert len(requests) == 1 + len(listed) * domain_tile_range(4).count
+    assert not any("20260916000000" in str(request.url) for request in requests)
+    assert int(frames[0].grid.levels.max()) == 2
+    assert int(frames[2].grid.levels.min()) == 4
+
+    # The series holds the cached frames and the gaps simply are not there.
+    out = write_series(
+        [(frame.grid, frame.validtime) for frame in frames], tmp_path / "w.nc", zoom=4
+    )
+    with xr.open_dataset(out) as dataset:
+        assert list(dataset["time"].values.astype("datetime64[s]").astype(str)) == [
+            "2026-09-16T00:00:00",
+            "2026-09-16T00:05:00",
+            "2026-09-16T00:15:00",
+            "2026-09-16T00:50:00",
+            "2026-09-16T01:00:00",
+        ]
+        assert dataset.attrs["frame_count"] == 5
+
+
+def test_fetch_window_without_cached_history_keeps_to_the_listing(
+    httpx_mock: HTTPXMock, fixtures_dir: Path, tmp_path: Path
+) -> None:
+    frames_dir = tmp_path / "frames"
+    _cache_frame(frames_dir, "20260916000000", 2)
+    listed = ["20260916005500", "20260916010000"]
+    _mock_window(httpx_mock, fixtures_dir, listed)
+    with JmaTileClient() as client:
+        frames, _ = fetch_window(
+            "2026091600",
+            1,
+            zoom=4,
+            step=0.5,
+            bbox=_spec().bbox,
+            method="max",
+            frames_dir=frames_dir,
+            client=client,
+            cached_history=False,
+        )
+    assert [frame.validtime for frame in frames] == listed
+
+
+def test_fetch_window_can_leave_grids_on_disk(
+    httpx_mock: HTTPXMock, fixtures_dir: Path, tmp_path: Path
+) -> None:
+    frames_dir = tmp_path / "frames"
+    _cache_frame(frames_dir, "20260916000000", 2)
+    listed = ["20260916005500", "20260916010000"]
+    _mock_window(httpx_mock, fixtures_dir, listed)
+
+    def window(client: JmaTileClient, *, hold_grids: bool) -> list[WindowFrame]:
+        frames, _ = fetch_window(
+            "2026091600",
+            1,
+            zoom=4,
+            step=0.5,
+            bbox=_spec().bbox,
+            method="max",
+            frames_dir=frames_dir,
+            client=client,
+            hold_grids=hold_grids,
+        )
+        return frames
+
+    with JmaTileClient() as client:
+        lazy = window(client, hold_grids=False)
+    assert [frame.held for frame in lazy] == [False, False, False]
+    assert all(frame.path is not None and frame.path.is_file() for frame in lazy)
+
+    httpx_mock.reset()
+    httpx_mock.add_response(
+        url=TARGET_TIMES_URL_TEMPLATE.format(kind="N1"),
+        content=json.dumps(
+            [{"basetime": v, "validtime": v, "elements": ["hrpns"]} for v in reversed(listed)]
+        ).encode(),
+    )
+    with JmaTileClient() as client:
+        held = window(client, hold_grids=True)
+    assert [frame.held for frame in held] == [True, True, True]
+    assert lazy == held
+    for a, b in zip(lazy, held, strict=True):
+        np.testing.assert_array_equal(a.load().levels, b.grid.levels)
+        np.testing.assert_array_equal(a.grid.lat, b.grid.lat)
+
+
+def test_window_frame_needs_a_grid_or_a_file() -> None:
+    target = TargetTime("20260916000000", "20260916000000", ("hrpns",))
+    with pytest.raises(ValueError, match="cache file"):
+        WindowFrame(target)

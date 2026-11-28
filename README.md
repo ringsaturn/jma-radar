@@ -185,11 +185,24 @@ series** with a `time` dimension (`rain_rate(time, lat, lon)` — renamed by
 `time` in seconds since the Unix epoch). With `--frames-dir`, every frame is
 also kept as an ordinary single-frame file under a directory keyed by the grid, and a
 later window fetches only the frames it lacks — a rolling rebuild every five minutes
-costs one frame of tiles. The series is written one frame at a time
-(`write_series`), so a window on the production grid (5000 x 5600 cells, 36 frames)
-needs about 1.5 GB rather than the 14 GB of stacking every frame as a float and packing
-the stack; the file is the same either way. `--json` prints a summary (the grid, one
-entry per frame with its cache path) on stdout; progress and logs go to stderr.
+costs one frame of tiles.
+
+The listing only reaches three hours back, so a longer window (`--hours 24`) takes
+its older part from the frame cache: every five-minute slot in the window before the
+listing's oldest analysis is read from `--frames-dir` when its file is there, and is
+a gap in the series (the `time` axis simply skips it) when it is not. Tiles are never
+requested for a slot the listing does not name. This is on by default
+(`--cached-history`); it adds nothing to a window the listing covers, and
+`--no-cached-history` keeps any window to the listing alone. Keep the frame cache
+(or a mirror of it) for as long as the windows you build.
+
+The series is written one frame at a time (`write_series`), each frame read from the
+cache as it is written and dropped after, so memory stays at about one frame whatever
+the window's length: a 24-hour window on the production grid (5000 x 5600 cells, 289
+frames) needs a few hundred MB, where stacking every frame as a float and packing the
+stack would need tens of GB; the file is the same either way. `--json` prints a
+summary (the grid, one entry per frame with its cache path, whether the listing named
+it — `listed` — and its observed cell count) on stdout; progress and logs go to stderr.
 
 In the series file `rain_rate` is packed as a byte with `scale_factor = 0.5` and
 `_FillValue = 255`: every class representative value is a whole half-millimetre, so
@@ -223,20 +236,22 @@ mosaic = assemble_mosaic(tiles, tile_range)  # Web Mercator level array
 grid = to_latlon_grid(mosaic, tile_range)  # nearest-neighbour -> lat/lon
 ds = jma_radar.to_dataset(grid, basetime=target.basetime, validtime=target.validtime, zoom=6)
 jma_radar.write_png(grid, "preview.png")  # quick-look, JMA colours
-```
 
-# A window of analyses, frames cached one file each, stacked into one series
+# A window of analyses, frames cached one file each, stacked into one series.
+# hold_grids=False leaves each frame on disk; write_series loads one at a time.
 frames, spec = jma_radar.fetch_window(
-    "2026091523", 3, zoom=8, step=0.005, bbox=(121, 20.5, 149, 45.5), method="max",
-    frames_dir="~/.cache/jma-radar/frames",
+    "2026091523", 24, zoom=8, step=0.005, bbox=(121, 20.5, 149, 45.5), method="max",
+    frames_dir="~/.cache/jma-radar/frames", hold_grids=False,
 )
-jma_radar.write_series([(f.grid, f.validtime) for f in frames], "window.nc", zoom=8, method="max")
+jma_radar.write_series([(f.load, f.validtime) for f in frames], "window.nc", zoom=8, method="max")
 # or, for a small window held in memory as an xarray.Dataset:
 series = jma_radar.to_series_dataset([(f.grid, f.validtime) for f in frames], zoom=8, method="max")
 jma_radar.write_netcdf(series, "window.nc")
+```
 
 Useful pieces: `decode_tile`, `level_to_dbz`, `level_to_rain_rate`, `rain_rate_to_dbz`,
-`make_grid`, `tile_bounds`, `parse_target_times`, `window_target_times`, `read_levels`,
+`make_grid`, `tile_bounds`, `parse_target_times`, `window_target_times`,
+`cached_history_times`, `read_levels`,
 `LEVEL_COLORS`, `LEVEL_LABELS`.
 
 ## NetCDF output

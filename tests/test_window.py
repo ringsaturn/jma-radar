@@ -516,7 +516,10 @@ def test_fetch_window_can_leave_grids_on_disk(
     httpx_mock.add_response(
         url=TARGET_TIMES_URL_TEMPLATE.format(kind="N1"),
         content=json.dumps(
-            [{"basetime": v, "validtime": v, "elements": ["hrpns"]} for v in reversed(listed)]
+            [
+                {"basetime": v, "validtime": v, "elements": ["hrpns", "hrpns_nd"]}
+                for v in reversed(listed)
+            ]
         ).encode(),
     )
     with JmaTileClient() as client:

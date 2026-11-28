@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import netCDF4
 import numpy as np
@@ -35,6 +35,7 @@ __all__ = [
     "DISCLAIMER",
     "RAIN_RATE_UNITS",
     "TIME_UNITS",
+    "FrameSource",
     "read_levels",
     "to_dataset",
     "to_series_dataset",
@@ -349,8 +350,19 @@ def _series_frames(frames: Sequence[tuple[LatLonGrid, str]]) -> list[tuple[LatLo
     return ordered
 
 
+#: A frame of a series as :func:`write_series` takes it: the grid itself,
+#: or a callable that loads it when the writer reaches it.
+FrameSource = LatLonGrid | Callable[[], LatLonGrid]
+
+
+def _same_grid(grid: LatLonGrid, lat: np.ndarray, lon: np.ndarray) -> bool:
+    return grid.shape == (lat.size, lon.size) and (
+        np.array_equal(grid.lat, lat) and np.array_equal(grid.lon, lon)
+    )
+
+
 def write_series(
-    frames: Sequence[tuple[LatLonGrid, str]],
+    frames: Sequence[tuple[FrameSource, str]],
     path: str | Path,
     *,
     zoom: int,
@@ -366,74 +378,117 @@ def write_series(
     compression. The difference is the cost of getting there. That path
     stacks every frame as a float and hands the stack to xarray to pack,
     which on the production grid (5000 x 5600 cells, 36 frames) peaks near
-    14 GB; this one packs each frame to its byte and writes it, so the peak
-    is the frames a caller already holds plus one frame in flight. ``frames``
-    are ``(grid, validtime)`` pairs on one grid, in any order.
+    14 GB; this one packs each frame to its byte and writes it.
+
+    ``frames`` are ``(source, validtime)`` pairs on one grid, in any order.
+    A source is a :class:`~jma_radar.mosaic.LatLonGrid`, or a callable
+    returning one (``WindowFrame.load``, say), called once when the writer
+    reaches that frame and dropped once it is written. With callables the
+    peak is one frame in flight whatever the series' length; with grids it
+    is the frames the caller already holds plus that one. Grids are checked
+    against each other before the file is opened; a loaded frame on another
+    grid is found when it is loaded, and the partial file is removed.
     """
     if not variable.isidentifier():
         raise ValueError(f"variable name {variable!r} is not a valid NetCDF name")
-    ordered = _series_frames(frames)
-    first, first_validtime = ordered[0]
+    ordered: list[tuple[FrameSource, str]]
+    if all(isinstance(source, LatLonGrid) for source, _ in frames):
+        ordered = list(_series_frames(cast(Sequence[tuple[LatLonGrid, str]], frames)))
+    else:
+        ordered = sorted(frames, key=lambda item: item[1])
+    if not ordered:
+        raise ValueError("a series needs at least one frame")
     validtimes = [validtime for _, validtime in ordered]
-    # A one-frame series carries every attribute and coordinate the file
-    # needs; only the span and the count are the whole series' own.
+    if len(set(validtimes)) != len(validtimes):
+        raise ValueError("a series cannot hold two frames at one time")
+    head = _load_frame(ordered[0][0])
+    lat = np.asarray(head.lat, dtype=np.float64)
+    lon = np.asarray(head.lon, dtype=np.float64)
+    nlat, nlon = head.shape
+    # A one-cell, one-frame series carries every attribute the file needs
+    # (none depends on the data); only the span and the count are the whole
+    # series' own. One cell, so the template costs nothing to hold.
     template = to_series_dataset(
-        [(first, first_validtime)], zoom=zoom, element=element, method=method, variable=variable
+        [(LatLonGrid(lat=lat[:1], lon=lon[:1], levels=head.levels[:1, :1].copy()), validtimes[0])],
+        zoom=zoom,
+        element=element,
+        method=method,
+        variable=variable,
     )
     template.attrs["last_validtime"] = _iso(validtimes[-1])
     template.attrs["frame_count"] = len(validtimes)
     times = np.array(
         [int(parse_time(validtime).timestamp()) for validtime in validtimes], dtype=np.int64
     )
-    nlat, nlon = first.shape
+    # The first frame is written by the loop like any other; only this name
+    # holds it until then, so it is dropped once written.
+    first: LatLonGrid | None = head
+    del head
 
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with netCDF4.Dataset(out, "w", format="NETCDF4") as nc:
-        nc.createDimension("time", len(ordered))
-        nc.createDimension("lat", nlat)
-        nc.createDimension("lon", nlon)
-        for name, values in (
-            ("time", times),
-            ("lat", template["lat"].values),
-            ("lon", template["lon"].values),
-        ):
-            # xarray gives a float coordinate a NaN fill; the file says so.
-            coord = nc.createVariable(
-                name, values.dtype, (name,), fill_value=np.nan if values.dtype.kind == "f" else None
-            )
-            coord.setncatts(dict(template[name].attrs))
-            coord[:] = values
-        data_options: dict[str, Any] = {
-            "zlib": compress,
-            "complevel": 4,
-            "shuffle": True,
-            "chunksizes": (1, nlat, nlon),
-        }
-        rain = nc.createVariable(
-            variable,
-            np.uint8,
-            ("time", "lat", "lon"),
-            fill_value=_SERIES_RAIN_RATE_ENCODING["_FillValue"],
-            **data_options,
-        )
-        rain.setncatts(
-            {
-                **template[variable].attrs,
-                "scale_factor": _SERIES_RAIN_RATE_ENCODING["scale_factor"],
-                "add_offset": _SERIES_RAIN_RATE_ENCODING["add_offset"],
+    try:
+        with netCDF4.Dataset(out, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", len(ordered))
+            nc.createDimension("lat", nlat)
+            nc.createDimension("lon", nlon)
+            for name, values in (("time", times), ("lat", lat), ("lon", lon)):
+                # xarray gives a float coordinate a NaN fill; the file says so.
+                coord = nc.createVariable(
+                    name,
+                    values.dtype,
+                    (name,),
+                    fill_value=np.nan if values.dtype.kind == "f" else None,
+                )
+                coord.setncatts(dict(template[name].attrs))
+                coord[:] = values
+            data_options: dict[str, Any] = {
+                "zlib": compress,
+                "complevel": 4,
+                "shuffle": True,
+                "chunksizes": (1, nlat, nlon),
             }
-        )
-        rain.set_auto_maskandscale(False)
-        level = nc.createVariable("level", np.uint8, ("time", "lat", "lon"), **data_options)
-        level.setncatts(dict(template["level"].attrs))
-        for index, (grid, _) in enumerate(ordered):
-            levels = np.asarray(grid.levels, dtype=np.uint8)
-            level[index] = levels
-            rain[index] = _PACKED_RAIN_RATE_TABLE[levels]
-        nc.setncatts(dict(template.attrs))
+            rain = nc.createVariable(
+                variable,
+                np.uint8,
+                ("time", "lat", "lon"),
+                fill_value=_SERIES_RAIN_RATE_ENCODING["_FillValue"],
+                **data_options,
+            )
+            rain.setncatts(
+                {
+                    **template[variable].attrs,
+                    "scale_factor": _SERIES_RAIN_RATE_ENCODING["scale_factor"],
+                    "add_offset": _SERIES_RAIN_RATE_ENCODING["add_offset"],
+                }
+            )
+            rain.set_auto_maskandscale(False)
+            level = nc.createVariable("level", np.uint8, ("time", "lat", "lon"), **data_options)
+            level.setncatts(dict(template["level"].attrs))
+            for index, (source, validtime) in enumerate(ordered):
+                if first is not None:
+                    grid, first = first, None
+                else:
+                    grid = _load_frame(source)
+                    if not _same_grid(grid, lat, lon):
+                        raise ValueError(
+                            f"frame {validtime} is not on the same grid as {validtimes[0]}"
+                        )
+                levels = np.asarray(grid.levels, dtype=np.uint8)
+                del grid
+                level[index] = levels
+                rain[index] = _PACKED_RAIN_RATE_TABLE[levels]
+                del levels
+            nc.setncatts(dict(template.attrs))
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
     logger.info("wrote %s", out)
     return out
+
+
+def _load_frame(source: FrameSource) -> LatLonGrid:
+    return source if isinstance(source, LatLonGrid) else source()
 
 
 def read_levels(path: str | Path) -> LatLonGrid:
